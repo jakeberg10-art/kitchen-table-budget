@@ -39,10 +39,12 @@
         return out;
       },
       async read(name) {
-        const r = await g(ROOT + ":/" + enc(name) + "?$select=eTag,@microsoft.graph.downloadUrl");
+        // No $select here: on personal OneDrive, $select drops the download link from the reply.
+        const r = await g(ROOT + ":/" + enc(name), { cache: "no-store" });
         if (r.status === 404) return null; if (!r.ok) throw httpErr(r);
-        const m = await r.json();
-        const c = await fetch(m["@microsoft.graph.downloadUrl"], { cache: "no-store" }); if (!c.ok) throw httpErr(c);
+        const m = await r.json(), dl = m["@microsoft.graph.downloadUrl"];
+        const c = dl ? await fetch(dl, { cache: "no-store" }) : await g(ROOT + ":/" + enc(name) + ":/content", { cache: "no-store" });
+        if (!c.ok) throw httpErr(c);
         const text = await c.text();
         return { data: text ? JSON.parse(text) : {}, etag: m.eTag };
       },
@@ -95,7 +97,7 @@
       if (F.loading) return F.loading;
       F.loading = (async () => {
         try { const r = await drive.read(f); F.server = r || { data: {}, etag: null }; lsSet("file:" + f, F.server); F.loaded = true; online = true; rebuild(f); notify(f) }
-        catch (e) { online = false; if (!F.server) F.server = null; rebuild(f); throw e }
+        catch (e) { online = false; if (!F.server) F.server = null; rebuild(f); status("Couldn't load " + f.replace(/\.json$/, "") + " from OneDrive (" + (e && (e.message || e.errorCode) || e) + "). Showing what this device saved last."); throw e }
         finally { F.loading = null }
         if ((pend[f] || []).length) schedule(f, 50);
         return F;
@@ -174,8 +176,9 @@
     async function poll() {
       if (document.visibilityState === "hidden") return;
       try {
-        const remote = await drive.list(); online = true; status("");
-        for (const f in files) { const F = files[f]; if (!F.loaded || flushing[f]) continue; if ((remote[f] || null) !== (F.server && F.server.etag || null)) { F.loaded = false; await load(f, true).catch(() => { }) } }
+        const remote = await drive.list(); online = true; let failed = false;
+        for (const f in files) { const F = files[f]; if (flushing[f]) continue; if (!F.loaded || (remote[f] || null) !== (F.server && F.server.etag || null)) { F.loaded = false; await load(f, true).catch(() => { failed = true }) } }
+        if (!failed) status("");
         for (const f in pend) if (pend[f].length) schedule(f, 10);
       } catch (e) { online = false }
     }
@@ -293,7 +296,7 @@
   }
 
   window.KTB = {
-    createStore, memoryDrive,
+    createStore, memoryDrive, graphDrive,
     account: () => account ? { name: account.name, username: account.username } : null,
     deviceName: () => lsGet("name") || "", setDeviceName: n => lsSet("name", n),
     exportBackup: async () => download(await store.exportAll(), "kitchen-table-budget-backup-" + new Date().toISOString().slice(0, 10) + ".json"),
